@@ -1,0 +1,143 @@
+services:
+
+  # ── 1. Local Edge AI: Gemma 4 (gemma3:4b ~4GB) via Ollama ───────────────
+  ollama:
+    image: ollama/ollama:latest
+    entrypoint: ["/bin/sh", "/opt/ollama-entrypoint.sh"]
+    environment:
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-gemma3:4b}
+      OLLAMA_EXTRA_MODEL: ${OLLAMA_EXTRA_MODEL:-}
+    ports:
+      - "${OLLAMA_PORT:-11435}:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+      - ./ollama/entrypoint.sh:/opt/ollama-entrypoint.sh:ro
+    security_opt:
+      - no-new-privileges:true
+    cpus: "4.0"
+    mem_limit: 8g
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /tmp/ollama-model-ready && ollama list >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 60          # Gemma 4 is ~4GB – allow up to 10 min for first pull
+      start_period: 30m
+    restart: unless-stopped
+    networks:
+      - mais-net
+
+  # ── 2. Internal Cross-Worker Rate-Limit Store (No Host Ports) ─────────────
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - SETUID
+      - SETGID
+      - DAC_OVERRIDE
+    cpus: "0.5"
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - mais-net
+
+  # ── 3. Python / Flask Backend ─────────────────────────────────────────────
+  backend:
+    build: ./backend
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_PATH: ${DATABASE_PATH:-/app/data/mais.sqlite}
+      OLLAMA_HOST: ${OLLAMA_HOST:-http://ollama:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-gemma3:4b}
+      AGENT_MAX_STEPS: ${AGENT_MAX_STEPS:-5}
+      ATTENDANCE_THRESHOLD: ${ATTENDANCE_THRESHOLD:-75}
+      ATTENDANCE_EDIT_WINDOW_HOURS: ${ATTENDANCE_EDIT_WINDOW_HOURS:-24}
+      SESSION_IDLE_TIMEOUT_MINUTES: ${SESSION_IDLE_TIMEOUT_MINUTES:-30}
+      MAX_ACTIVE_SESSIONS_PER_USER: ${MAX_ACTIVE_SESSIONS_PER_USER:-3}
+      ENABLE_MFA: ${ENABLE_MFA:-true}
+      FLASK_ENV: ${FLASK_ENV:-production}
+      STRICT_PRODUCTION_SECRETS: ${STRICT_PRODUCTION_SECRETS:-false}
+      SECRET_KEY: ${SECRET_KEY:-dev-change-me-in-production-32-bytes-min}
+      PII_ENCRYPTION_KEY: ${PII_ENCRYPTION_KEY:-}
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      CORS_ORIGINS: ${CORS_ORIGINS:-https://localhost:18443,https://127.0.0.1:18443,http://localhost:18080,http://127.0.0.1:18080,http://localhost:5173,http://127.0.0.1:5173}
+      RATELIMIT_STORAGE_URI: ${RATELIMIT_STORAGE_URI:-redis://redis:6379/0}
+      GUNICORN_WORKERS: ${GUNICORN_WORKERS:-4}
+    ports:
+      - "${BACKEND_PORT:-18000}:5000"
+    volumes:
+      - ./data:/app/data
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - DAC_OVERRIDE
+      - FOWNER
+      - CHOWN
+    cpus: "2.0"
+    mem_limit: 2g
+    depends_on:
+      ollama:
+        condition: service_started   # Fault-isolated: Ollama offline != backend blocked
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:5000/health/ready >/dev/null"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    restart: unless-stopped
+    networks:
+      - mais-net
+
+  # ── 4. React SPA + Apache Unified TLS Gateway ─────────────────────────────
+  frontend:
+    build: ./frontend
+    environment:
+      FRONTEND_HTTPS_PORT: ${FRONTEND_HTTPS_PORT:-18443}
+    ports:
+      - "${FRONTEND_PORT:-18080}:80"
+      - "${FRONTEND_HTTPS_PORT:-18443}:443"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+      - SETUID
+      - SETGID
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+    cpus: "1.0"
+    mem_limit: 512m
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -kfsS https://localhost:443/ >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+    networks:
+      - mais-net
+
+networks:
+  mais-net:
+    driver: bridge
+
+volumes:
+  ollama_data:
