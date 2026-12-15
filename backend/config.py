@@ -2,6 +2,7 @@
 backend/config.py
 Centralised environment configuration, feature flags, secret validation,
 and maintenance toggles for the Modular Academic Information System (MAIS).
+Configured for TUKE KPI Student PaaS (Coolify) single-file Compose deployment.
 """
 import os
 import base64
@@ -61,10 +62,13 @@ def validate_startup_secrets(
 class Config:
     # ── Flask core ────────────────────────────────────────────────────────────
     ENV = os.getenv("FLASK_ENV", "production")
-    SECRET_KEY = os.getenv("SECRET_KEY", "dev-change-me-in-production-32-bytes-min")
-    STRICT_PRODUCTION_SECRETS = os.getenv("STRICT_PRODUCTION_SECRETS", "false").lower() in ("true", "1", "yes")
+    SECRET_KEY = os.getenv("SECRET_KEY", "")
+    STRICT_PRODUCTION_SECRETS = os.getenv("STRICT_PRODUCTION_SECRETS", "true").lower() in ("true", "1", "yes")
     DEBUG = ENV == "development"
     TESTING = False
+
+    # Number of upstream reverse proxy hops (Coolify Traefik -> Apache -> Flask = 2)
+    PROXY_HOPS = int(os.getenv("PROXY_HOPS", "2"))
 
     # ── Cookie & CORS Policy ──────────────────────────────────────────────────
     COOKIE_SECURE = os.getenv(
@@ -111,11 +115,11 @@ class Config:
                 "PII_ENCRYPTION_KEY must be set explicitly when STRICT_PRODUCTION_SECRETS=true. "
                 "Generate with: python -c \"from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())\""
             )
-        PII_ENCRYPTION_KEY = _derive_fernet_key(SECRET_KEY)
+        PII_ENCRYPTION_KEY = _derive_fernet_key(SECRET_KEY or "dev-change-me-in-production-32-bytes-min")
 
-    # ── AI Engine (Gemma 4 / gemma3:4b via Ollama) ───────────────────────────
+    # ── AI Engine (Ollama — defaults to compact gemma3:1b for shared PaaS) ────
     OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://ollama:11434")
-    OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "gemma3:4b")
+    OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "gemma3:1b")
     AGENT_MAX_STEPS = int(os.getenv("AGENT_MAX_STEPS", "5"))
 
     # ── Business rules ────────────────────────────────────────────────────────

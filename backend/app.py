@@ -1,15 +1,17 @@
 """
 backend/app.py
-MAIS Flask Application Factory
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-• ProxyFix middleware for Apache TLS reverse proxy headers
+MAIS Flask Application Factory (TUKE KPI Student PaaS / Coolify Edition)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+• ProxyFix middleware supporting Coolify Traefik -> Apache -> Flask hop chain
 • Fault-isolated blueprint registration (a broken module never kills the core)
 • Module maintenance-mode guard (per-blueprint before_request hook)
 • Flask-Limiter shared Redis rate limiting
 • Global Default-Deny RBAC+ABAC & strict Content-Type guards
 • GET /health/ready → database + AI engine + all 5 module statuses
+• GET /openapi.json → dynamic OpenAPI 3.0.3 schema covering all API & health routes
 """
 import logging
+import re
 import time
 
 import httpx
@@ -36,6 +38,115 @@ logger = logging.getLogger(__name__)
 # ── Boot timestamp (used by /health/ready) ───────────────────────────────────
 _BOOT_TIME = time.time()
 
+_PATH_PARAM_RE = re.compile(r"<(?:([a-zA-Z_][a-zA-Z0-9_]*):)?([a-zA-Z_][a-zA-Z0-9_]*)>")
+_CONVERTER_TYPE_MAP = {
+    "int": "integer",
+    "float": "number",
+    "string": "string",
+    "path": "string",
+    "uuid": "string",
+}
+
+
+def _build_openapi_spec(app: Flask) -> dict:
+    """Dynamically builds an OpenAPI 3.0.3 specification from registered Flask routes."""
+    paths: dict[str, dict] = {}
+    allowed_methods = {"GET", "POST", "PUT", "PATCH", "DELETE"}
+
+    for rule in sorted(app.url_map.iter_rules(), key=lambda r: r.rule):
+        if rule.endpoint == "static":
+            continue
+        if not (
+            rule.rule.startswith("/api/")
+            or rule.rule in ("/health/ready", "/openapi.json")
+        ):
+            continue
+
+        params = []
+
+        def _replace_param(match: re.Match) -> str:
+            converter = match.group(1) or "string"
+            name = match.group(2)
+            params.append({
+                "name": name,
+                "in": "path",
+                "required": True,
+                "schema": {"type": _CONVERTER_TYPE_MAP.get(converter, "string")},
+            })
+            return f"{{{name}}}"
+
+        openapi_path = _PATH_PARAM_RE.sub(_replace_param, rule.rule)
+        view_func = app.view_functions.get(rule.endpoint)
+        is_public = (not rule.rule.startswith("/api/")) or bool(
+            getattr(view_func, "_mais_is_public", False)
+        )
+        roles = list(getattr(view_func, "_mais_roles", []) or [])
+        doc = (getattr(view_func, "__doc__", None) or "").strip()
+        summary = doc.splitlines()[0].strip() if doc else rule.endpoint.replace("_", " ").title()
+
+        if rule.rule.startswith("/api/"):
+            parts = rule.rule.split("/")
+            tag = parts[2] if len(parts) > 2 else "core"
+        else:
+            tag = "system"
+
+        path_item = paths.setdefault(openapi_path, {})
+        for method in sorted((rule.methods or set()) & allowed_methods):
+            m_low = method.lower()
+            operation: dict = {
+                "tags": [tag],
+                "summary": summary,
+                "operationId": f"{m_low}_{rule.endpoint.replace('.', '_')}",
+                "responses": {
+                    "200": {"description": "Successful response"},
+                },
+            }
+            if params:
+                operation["parameters"] = list(params)
+
+            if is_public:
+                operation["security"] = []
+            else:
+                sec: list[dict] = [{"SessionCookie": []}]
+                if m_low in ("post", "put", "patch", "delete"):
+                    sec.append({"CsrfToken": []})
+                operation["security"] = sec
+                operation["responses"]["401"] = {"description": "Authentication required or session invalid"}
+                operation["responses"]["403"] = {"description": "RBAC, ABAC, or CSRF authorization denied"}
+                if roles:
+                    operation["x-required-roles"] = roles
+
+            path_item[m_low] = operation
+
+    return {
+        "openapi": "3.0.3",
+        "info": {
+            "title": "TUKE MAIS API",
+            "version": "1.0.0",
+            "description": (
+                "Modular Academic Information System (Technical University of Košice) REST API. "
+                "Zero-trust endpoints require signed HttpOnly session cookie (mais_session) and "
+                "double-submit X-CSRF-Token header on state-changing requests."
+            ),
+        },
+        "servers": [{"url": "/"}],
+        "components": {
+            "securitySchemes": {
+                "SessionCookie": {
+                    "type": "apiKey",
+                    "in": "cookie",
+                    "name": "mais_session",
+                },
+                "CsrfToken": {
+                    "type": "apiKey",
+                    "in": "header",
+                    "name": "X-CSRF-Token",
+                },
+            }
+        },
+        "paths": paths,
+    }
+
 
 def create_app(config_class=None):
     app = Flask(__name__)
@@ -45,8 +156,9 @@ def create_app(config_class=None):
     app.config.from_object(cfg)
     app.config["MAX_CONTENT_LENGTH"] = 15 * 1024 * 1024
 
-    # Trust 1 upstream reverse proxy hop (Apache HTTPS gateway)
-    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_port=1)
+    # Trust upstream reverse proxy hops (Coolify Traefik -> Apache -> Flask = 2)
+    proxy_hops = int(app.config.get("PROXY_HOPS", 2))
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=proxy_hops, x_proto=1, x_host=1, x_port=1)
 
     # ── Extensions ────────────────────────────────────────────────────────────
     cors_origins = app.config.get("CORS_ORIGINS", ["https://localhost:18443", "https://127.0.0.1:18443"])
@@ -119,13 +231,14 @@ def _register_blueprints(app: Flask):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Core health, search, and notification routes
+# Core health, OpenAPI, search, and notification routes
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _register_core_routes(app: Flask):
 
     @app.get("/health/ready")
     def health_ready():
+        """Readiness probe reporting database, AI engine, and module statuses."""
         db_status = "CONNECTED"
         try:
             with db.engine.connect() as conn:
@@ -152,9 +265,15 @@ def _register_core_routes(app: Flask):
         }
         return jsonify(payload), 200
 
+    @app.get("/openapi.json")
+    def openapi_spec():
+        """Returns the OpenAPI 3.0.3 schema for all registered MAIS API endpoints."""
+        return jsonify(_build_openapi_spec(app)), 200
+
     @app.get("/api/search")
     @require_auth(roles=["STUDENT", "LECTURER", "ACADEMIC_OFFICE", "ID_ADMIN"])
     def global_search():
+        """Global search across courses, rooms, and notices."""
         from flask import request
         q = (request.args.get("q") or "").strip()
         if not q or len(q) < 2:
@@ -195,6 +314,7 @@ def _register_core_routes(app: Flask):
     @app.get("/api/notifications")
     @require_auth(roles=["STUDENT", "LECTURER", "ACADEMIC_OFFICE", "ID_ADMIN"])
     def get_user_notifications():
+        """Lists the authenticated user's latest notifications."""
         from flask import g
         with db.engine.connect() as conn:
             rows = conn.execute(
@@ -208,6 +328,7 @@ def _register_core_routes(app: Flask):
     @app.patch("/api/notifications/<int:notification_id>/read")
     @require_auth(roles=["STUDENT", "LECTURER", "ACADEMIC_OFFICE", "ID_ADMIN"])
     def mark_notification_read(notification_id: int):
+        """Marks a single notification as read."""
         from flask import g
         with db.engine.connect() as conn:
             conn.execute(
@@ -220,6 +341,7 @@ def _register_core_routes(app: Flask):
     @app.post("/api/notifications/mark-all-read")
     @require_auth(roles=["STUDENT", "LECTURER", "ACADEMIC_OFFICE", "ID_ADMIN"])
     def mark_all_notifications_read():
+        """Marks all notifications for the current user as read."""
         from flask import g
         with db.engine.connect() as conn:
             conn.execute(

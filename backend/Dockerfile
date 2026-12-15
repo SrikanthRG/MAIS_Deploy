@@ -18,12 +18,13 @@ RUN python -m venv "$VIRTUAL_ENV" \
     && pip install --no-cache-dir --upgrade pip \
     && pip install --no-cache-dir -r requirements.txt
 
-# ── Non-root user for security ───────────────────────────────────────────────
+# ── Non-root user & self-contained SQL bootstrap dirs ────────────────────────
 RUN useradd --no-create-home --shell /bin/false maisuser \
-    && mkdir -p /app/data/syllabi \
-    && chown -R maisuser:maisuser /app
+    && mkdir -p /app/data/syllabi /app/data/backups /app/init_sql \
+    && chown -R maisuser:maisuser /app \
+    && chmod 700 /app/data /app/data/syllabi /app/data/backups
 
-# ── Application code ─────────────────────────────────────────────────────────
+# ── Application code (includes /app/init_sql/{01_schema,02_seed}.sql) ────────
 COPY --chown=maisuser:maisuser . /app
 
 RUN chmod +x /app/entrypoint.sh

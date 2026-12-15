@@ -109,7 +109,9 @@ class AuthClient:
 
 def _find_schema_sql():
     candidates = [
+        "/app/init_sql/01_schema.sql",
         "/app/data/01_schema.sql",
+        os.path.join(os.path.dirname(__file__), "..", "init_sql", "01_schema.sql"),
         os.path.join(os.path.dirname(__file__), "..", "..", "data", "01_schema.sql"),
         os.path.join(os.getcwd(), "data", "01_schema.sql"),
     ]
